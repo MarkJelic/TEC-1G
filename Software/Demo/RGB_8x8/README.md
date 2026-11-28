@@ -102,25 +102,4 @@ plus 1 column; a space is 3 columns.
 - **Fades** don't touch the frame buffer. The scan just starts 1, 2 or 3 slices later, so every level drops by one. That one trick gives both the scene transitions and the breathing.
 - **Timing:** every row takes exactly 1828 T, and a scan takes about 15,100 T, about 265 scans a second. Each animation step (a "tick") is 4 scans plus the scene's drawing time. The matrix is blank while a scene draws, which takes 0.4-2.6 ms depending on the scene, so the show runs at about 55-64 ticks a second.
 
-## DIAG ROM integration notes
 
-Findings from the DIAG 1.1 source (`ROMs/DIAGs/source` in MarkJelic/TEC-1G):
-
-- The DIAG ROM is Craig Hart's, assembled with TASM (`-80 -b -fFF`) into a 16K image. The main code runs from $C300. Its RAM variables sit at $0800-$0985, the Pi/GLCD/SD buffers from $1000 to about $1700, and the stack at $3FFF and below. In the 16K image, $E1AA-$FFEB is free ($FF): about 7.7 KB.
-- **Correction: `matrix_library.asm` is not the 8x8 display code.** It is the QWERTY matrix *keyboard* scanner (KEYSCAN, matscan, KEY2ASC). The Matrix keyboard test (`ks: call KEYSCAN`), the joystick test (`ms: call matscan`) and others use it, so it must stay. The old mono 8x8 demo that this replaces lives in `Diags_Main.asm`:
-  - Code: `ex8` through `ex8Scan`, including `e8anim`, `scrollText` and the scan loop (about 224 bytes).
-  - Data: `pacTable` in `Diags_Strings_Variables.asm` (56 bytes). The `ex8X`/`ex8Y` equates are in `Diags_includes.asm`, and the RAM variables `e8x8Buff`, `scBit` and `scByte` take 10 bytes.
-  - Removing all of that frees about 280 bytes of ROM. Keep `barDly`, which other tests use.
-- **Hook points.** Both tables call tests with a return address already pushed, so the demo's RET goes straight back:
-  - `menuTable`: change `.dw ex8msg, ex8` to `.dw ex8msg, rgbDemo`. Then change the string `ex8msg` to something like `"RGB 8x8 Demo"`. Return lands at `menuRet`, which waits for the AD key to be released and beeps.
-  - `burnTable`: change `.dw ex8msg, ex8` to `.dw ex8msg, rgbBurn`. The burn entry plays all 22 scenes once (about 2 minutes) and returns to the burn-in loop. A key press during burn-in also returns at once, although DIAG's own NMI-to-reset exit may get there first.
-- **Simplest way in:** the source uses ASM80 syntax (EQU, DB, `$` hex) rather than TASM's, so don't paste it into the TASM build. Assemble it on its own for ROM:
-  1. Set `DEMOORG EQU $E200`, which is just past the current end of code ($E1A9), and assemble with ASM80.
-  2. Burn the bytes at ROM offset $2200.
-  3. In the DIAG source, add `rgbDemo .equ 0E200h` and `rgbBurn .equ 0E203h`. A jump table at the start keeps those two addresses fixed.
-
-  I test-built at $E200 and ran it on the emulator with that ROM area write-protected: it ran cleanly, with no writes to ROM, and the RAM test build is 4,965 bytes, so a ROM build at $E200 would end at $F564. It needs no MON3 or DIAG routines; it drives the LCD, 7-seg, keypad and matrix ports itself.
-- **RAM:** `DEMORAM EQU $2000` uses $2000-$24FF (1,280 bytes). That is free in the DIAG (between its buffers and the stack) and under MON3 (user RAM). `DEMORAM` must be on a 256-byte boundary.
-- **Stack:** it uses about 24 bytes of the caller's stack, plus the return address.
-- **Saved and restored:** IX, IY and BC'/DE'/HL'. Interrupts are switched off while it runs and the previous state is put back on exit, because DIAG runs with EI and an IM1 stub. The 7-seg and matrix are blanked on exit.
-- **Ports:** keypad DA on $03 bit 6 and key code on $00, both polled. LCD on $04/$84, using fixed 60 µs delays and no busy polling. 7-seg on $01/$02. Matrix on $05 (rows), $06 (red), $F8 (green) and $F9 (blue).
