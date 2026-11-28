@@ -19,7 +19,7 @@ Files:
 
 1. On the TEC-1G, start MON3's Intel HEX load (Fn-4).
 2. Send `matrix-demo.hex` at 4800, 8, N, 2. On the Windows laptop, use Tera Term's File > Send file.
-3. Wait for PASS, then GO 4000.
+3. Wait for PASS, then AD 4000 GO.
 
 The demo starts in RUN mode on scene 1. AD returns to MON3.
 
@@ -94,7 +94,7 @@ Upper and lower case both work, as do digits, space and `! - . : + = *`.
 `SCNTAB` to the number of columns × 4 / 32. Each character is its width
 plus 1 column; a space is 3 columns.
 
-## How it works (for the lesson)
+## How it works
 
 - **Frame buffer:** one byte per pixel, `%00RRGGBB`, so each pixel holds 64 colours. Scenes only draw into this buffer.
 - **Scan:** per row there are three slices of 3, 9 and 36 units (30 T each), the scheme from matrix-duty4. A level-1 pixel is lit in slice A only, level 2 in A and B, and level 3 in all three. That gives lit times of 112, 404 and 1533 T, about 7%, 26% and 100%, measured on the emulator. The rows are blanked before each colour change, as in the matrix-duty tests.
@@ -124,22 +124,3 @@ Findings from the DIAG 1.1 source (`ROMs/DIAGs/source` in MarkJelic/TEC-1G):
 - **Stack:** it uses about 24 bytes of the caller's stack, plus the return address.
 - **Saved and restored:** IX, IY and BC'/DE'/HL'. Interrupts are switched off while it runs and the previous state is put back on exit, because DIAG runs with EI and an IM1 stub. The 7-seg and matrix are blanked on exit.
 - **Ports:** keypad DA on $03 bit 6 and key code on $00, both polled. LCD on $04/$84, using fixed 60 µs delays and no busy polling. 7-seg on $01/$02. Matrix on $05 (rows), $06 (red), $F8 (green) and $F9 (blue).
-
-## Size
-
-4,965 bytes of ROM, of which data is about 1.3 KB: font 253, title stream, scene table and names, LCD text, and the sine, angle and spiral tables. That is over the ~4 KB aim, but it fits easily in DIAG's 7.7 KB of free space (a ROM build at $E200 would end at $F564). The easiest savings, if you want them: drop an early scene such as warp or the 64-colour wave, shorten the scene names, or trim the font to only the characters you use.
-
-## Tested on the emulator only, not on hardware
-
-- The Z80 emulator checked:
-  - RUN order 1-15 with wrap-around.
-  - Every key: + and - (including presses made during a fade), GO hold and release, 0 restart, F RUN/STEP, and AD exit with SP restored.
-  - The burn-in pass of all 22 scenes, and any key ending it.
-  - No writes outside the RAM block and stack, and none into ROM in the $E200 build.
-  - Row timing: every row 1828 T, in both the converting and the normal scans.
-  - The light actually emitted per pixel, which gave the 7%/26%/100% ratios.
-- Preview GIFs were rendered from the light the emulated scan actually produced, with a display gamma applied. Real LEDs will look different, especially the dim levels.
-- Not yet seen on hardware:
-  - Whether the matrix-off gap during drawing (0.4-2.6 ms in every 16-19 ms) shows as flicker. Fire, rain, radar, wipes, spiral and warp have the longest gaps.
-  - Whether the fixed LCD delays are long enough for your LCD.
-  - Whether the keypad's NMI (if your board routes DA to NMI) disturbs anything. The demo doesn't rely on it.
