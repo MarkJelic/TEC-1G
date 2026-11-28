@@ -1,0 +1,2932 @@
+;=====================================
+;MATRIX-DEMO.Z80  TEC-1G RGB 8x8
+;showcase for the DIAG ROM and MON3.
+;ASM80. Test build: load the HEX,
+;then GO 4000.
+;=====================================
+;
+;A self-running show of 22 scenes on
+;the RGB 8x8 matrix: classic effects,
+;Matrix-style digital rain, plasma,
+;fire, scrolling text, plus hold
+;scenes for checking the matrix.
+;
+;Credit: the row scan, its timing and
+;the four perceptual brightness levels
+;come from the matrix-duty2, duty3 and
+;duty4 tests (MatrixTests and
+;LESSON.md), proven on hardware.
+;
+;Entry points (a jump table at the
+;start, so the address is fixed):
+;DEMOORG+0 interactive demo.
+;DEMOORG+3 one pass of all scenes,
+;then return (DIAG burn-in).
+;Both return with RET. Self-contained:
+;no MON3 or DIAG calls. RAM is a
+;$500 byte block at DEMORAM. Uses
+;about 24 bytes of the caller's
+;stack. IX, IY and the shadow
+;registers are saved and restored.
+;Interrupts are held off while it
+;runs and restored on exit.
+;
+;Hex keypad, interactive mode:
+;+ next scene, - previous scene,
+;GO hold (freeze) or release,
+;0 restart scene, F RUN or STEP,
+;AD exit.
+;RUN steps through scenes 1-15 by
+;itself. STEP stays on one scene.
+;Any key ends the burn-in pass.
+;
+;Frame buffer: 64 bytes, one per
+;pixel, top-left first, %00RRGGBB
+;(2 bits per colour, 64 colours).
+;After each animation step the next
+;scan converts it, one row at a time
+;inside the long slice, into the back
+;plane buffer (thermometer coded),
+;then the buffers swap. No dark gap
+;for the conversion.
+;
+;SCAN: per row three slices of 3, 9
+;and 36 units (30 T each), so levels
+;1/2/3 are lit 3/12/48 units. With
+;overheads: 112, 404 and 1533 T, or
+;about 7%, 26% and 100%. Every row
+;takes 1828 T, a scan about 15100 T
+;(about 265 scans a second). Four
+;scans per animation step; the step
+;itself (2-10k T by scene) runs with
+;the matrix blank. Fades shift the
+;slices (see SCAN).
+
+;Code address
+DEMOORG  EQU  $4000
+;RAM, $XX00 only
+DEMORAM  EQU  $2000
+
+  ORG  DEMOORG
+
+  .INCLUDE "lib-constants.z80"
+
+SIMP     EQU  $03  ;Key DA and cfg
+KEYB     EQU  $00  ;74C923 key code
+KDAMASK  EQU  $40  ;Bit 6, 0=pressed
+KPLUS    EQU  $10  ;+ key
+KMINUS   EQU  $11  ;- key
+KGO      EQU  $12  ;GO key
+KADDR    EQU  $13  ;AD key
+KZERO    EQU  $00  ;0 key
+KMODE    EQU  $0F  ;F key
+NSCANS   EQU  4    ;Scans per tick
+NSCENE   EQU  22   ;All scenes
+NSHOW    EQU  15   ;RUN loops 1-15
+FSTEP    EQU  3    ;Ticks per fade
+SCRSPD   EQU  4    ;Ticks per column
+TICKU    EQU  32   ;Duration unit
+
+;RAM map ($500 bytes). Plane buffers
+;and FB must not cross a page.
+;8 x 18
+PLANE0   EQU  DEMORAM
+;8 x 18
+PLANE1   EQU  DEMORAM+$300
+;Scene
+VSCENE   EQU  DEMORAM+$90
+;0 RUN
+VMODE    EQU  DEMORAM+$91
+;1 hold
+VHOLD    EQU  DEMORAM+$92
+;Burn-in
+VONCE    EQU  DEMORAM+$93
+;0-3
+VFADE    EQU  DEMORAM+$94
+;1 out
+VFDIR    EQU  DEMORAM+$95
+;Fade count
+VFCNT    EQU  DEMORAM+$96
+;Next scene
+VNEXT    EQU  DEMORAM+$97
+;2 bytes
+VTICK    EQU  DEMORAM+$98
+;2 bytes
+VDUR     EQU  DEMORAM+$9A
+;Key down
+VKEY     EQU  DEMORAM+$9C
+;New key
+VKCODE   EQU  DEMORAM+$9D
+;Digit flip
+VSEG     EQU  DEMORAM+$9E
+;Units seg
+VSEGL    EQU  DEMORAM+$9F
+;Tens seg
+VSEGH    EQU  DEMORAM+$A0
+;LCD pump
+VLCDP    EQU  DEMORAM+$A1
+;2 bytes
+VSEED    EQU  DEMORAM+$A2
+;Scene fade
+VSFADE   EQU  DEMORAM+$A4
+;2 bytes
+VSAVSP   EQU  DEMORAM+$A5
+;Int state
+VIFF     EQU  DEMORAM+$A7
+;Scene arg
+VPARAM   EQU  DEMORAM+$A8
+;2 bytes
+VTICKP   EQU  DEMORAM+$A9
+;Loop count
+VCNT     EQU  DEMORAM+$AB
+;Scan count
+VSCNT    EQU  DEMORAM+$AC
+;Pass end
+VLAST    EQU  DEMORAM+$AD
+;Convert
+VCONV    EQU  DEMORAM+$AE
+;Shown page
+VFRONT   EQU  DEMORAM+$AF
+;Back, 2 bytes
+VBACKP   EQU  DEMORAM+$B0
+;64 pixels
+FB       EQU  DEMORAM+$100
+;Scene vars
+SV       EQU  DEMORAM+$140
+;Dim table
+DECTAB   EQU  DEMORAM+$200
+;Glyph ptrs
+FONTIX   EQU  DEMORAM+$240
+;80 chars
+LCDBUF   EQU  DEMORAM+$390
+;Fire colours, sine and rainbow, page
+;aligned for quick lookups.
+PALPG    EQU  DEMORAM/256+2
+;16 bytes
+FIRERAM  EQU  DEMORAM+$2C0
+FIRELO   EQU  $C0  ;Its low byte
+;32 bytes
+SINRAM   EQU  DEMORAM+$2E0
+SINLO    EQU  $E0  ;Its low byte
+HUEPG    EQU  DEMORAM/256+4
+;16 x 16
+HUERAM   EQU  DEMORAM+$400
+;Text scene variables
+TXP      EQU  SV+0 ;Text pointer
+TXB      EQU  SV+2 ;Text start
+GLP      EQU  SV+4 ;Glyph column
+GAP      EQU  SV+6 ;Gap pending
+STC      EQU  SV+7 ;Step count
+TBUF     EQU  SV+8 ;8 columns
+;Colour style
+TMOD     EQU  SV+16
+;Hue offset
+TW       EQU  SV+17
+;Colours %00RRGGBB
+CWHITE   EQU  $3F
+CRED     EQU  $30
+CYEL     EQU  $3C
+CGREEN   EQU  $0C
+CCYAN    EQU  $0F
+CBLUE    EQU  $03
+CMAG     EQU  $33
+;Title column colours (shares TMOD)
+TCOL     EQU  SV+16
+
+;Jump table: keep these first.
+  JP   DEMO
+  JP   DEMOONE
+
+;-------------------------------------
+;Entry. DEMOONE runs every scene once
+;and returns (burn-in). DEMO runs
+;until AD is pressed.
+;-------------------------------------
+DEMO:
+  XOR  A
+  JR   DEMGO
+DEMOONE:
+  LD   A,1
+DEMGO:
+  LD   (VONCE),A
+  LD   A,I         ;P/V = IFF2
+  DI
+  LD   A,0
+  JP   PO,DEMNI
+  INC  A
+DEMNI:
+  LD   (VIFF),A
+  PUSH IX
+  PUSH IY
+  EXX
+  PUSH BC
+  PUSH DE
+  PUSH HL
+  EXX
+  LD   (VSAVSP),SP
+  CALL MXOFF
+  LD   A,PLANE0/256
+  LD   (VFRONT),A
+  LD   HL,PLANE1
+  LD   (VBACKP),HL
+  LD   HL,PLANE0
+  LD   DE,PLANE0+1
+  LD   BC,143
+  LD   (HL),0
+  LDIR
+  LD   HL,PLANE1
+  LD   DE,PLANE1+1
+  LD   BC,143
+  LD   (HL),0
+  LDIR
+  LD   A,R
+  LD   L,A
+  LD   H,$AC
+  SET  0,L         ;Never zero
+  LD   (VSEED),HL
+  CALL MKDEC
+  CALL MKFONT
+  LD   HL,FIRET    ;Fire, sine to RAM
+  LD   DE,FIRERAM
+  LD   BC,64
+  LDIR
+  LD   DE,HUERAM   ;Rainbow x 16
+  LD   C,16
+MKHUE:
+  LD   HL,HUETAB
+  LD   B,0
+  PUSH BC
+  LD   C,16
+  LDIR
+  POP  BC
+  DEC  C
+  JR   NZ,MKHUE
+  XOR  A
+  LD   (VMODE),A
+  LD   (VHOLD),A
+  LD   (VFDIR),A
+  LD   (VSEG),A
+  LD   (VLAST),A
+  INC  A
+  LD   (VKEY),A    ;Wait for release
+  LD   A,$FF
+  LD   (VKCODE),A
+  LD   A,$0C       ;LCD on, no cursor
+  OUT  (LCDINST),A
+  CALL LCDDLY
+  XOR  A
+  CALL STSCN
+
+;-------------------------------------
+;Main loop: NSCANS scans per tick,
+;each followed by short fixed jobs,
+;then keys, animation, fades and the
+;conversion, with all rows blanked.
+;-------------------------------------
+MLOOP:
+  LD   A,NSCANS
+  LD   (VSCNT),A
+MLSCAN:
+  CALL SCAN
+  CALL SEGPMP
+  CALL KEYCHK
+  CALL LCDPMP
+  LD   HL,VSCNT
+  DEC  (HL)
+  JP   NZ,MLSCAN
+  LD   A,(VKCODE)
+  CP   $FF
+  CALL NZ,DOKEY
+  LD   A,(VHOLD)
+  OR   A
+  CALL Z,DOTICK
+  CALL DOFADE
+MLTICK:
+  LD   A,1
+  LD   (VCONV),A   ;Next scan converts
+  JP   MLOOP
+
+;Run one animation step of the scene.
+DOTICK:
+  LD   HL,(VTICKP)
+  CALL JPHL
+  LD   HL,(VTICK)
+  INC  HL
+  LD   (VTICK),HL
+  RET
+JPHL:
+  JP   (HL)
+
+;-------------------------------------
+;Keys. Called once per tick with the
+;new key code in VKCODE.
+;-------------------------------------
+DOKEY:
+  LD   B,A
+  LD   A,$FF
+  LD   (VKCODE),A
+  LD   A,(VONCE)
+  OR   A
+  JP   NZ,EXIT     ;Burn-in: any key
+  LD   A,B
+  CP   KADDR
+  JP   Z,EXIT
+  CP   KPLUS
+  JR   NZ,DOK1
+  CALL CURSCN
+  INC  A
+  CP   NSCENE
+  JR   C,GOSCN
+  XOR  A
+  JR   GOSCN
+DOK1:
+  CP   KMINUS
+  JR   NZ,DOK2
+  CALL CURSCN
+  SUB  1
+  JR   NC,GOSCN
+  LD   A,NSCENE-1
+  JR   GOSCN
+DOK2:
+  CP   KZERO
+  JR   NZ,DOK3
+  LD   A,(VSCENE)
+  JR   GOSCN
+DOK3:
+  CP   KGO
+  JR   NZ,DOK4
+  LD   A,(VHOLD)
+  XOR  1
+  LD   (VHOLD),A
+  JP   MKLCD
+DOK4:
+  CP   KMODE
+  RET  NZ
+  LD   A,(VMODE)
+  XOR  1
+  LD   (VMODE),A
+  JP   MKLCD
+
+;A = scene shown, or the one being
+;faded to.
+CURSCN:
+  LD   A,(VFDIR)
+  CP   1
+  LD   A,(VNEXT)
+  RET  Z
+  LD   A,(VSCENE)
+  RET
+
+;Start a fade out to scene A.
+GOSCN:
+  LD   (VNEXT),A
+  LD   A,1
+  LD   (VFDIR),A
+  LD   (VFCNT),A
+  RET
+
+;-------------------------------------
+;Fades and auto-advance, once a tick.
+;-------------------------------------
+DOFADE:
+  LD   A,(VFDIR)
+  OR   A
+  JR   Z,DOFAUT
+  LD   HL,VFCNT
+  DEC  (HL)
+  RET  NZ
+  LD   (HL),FSTEP
+  LD   HL,VFADE
+  CP   1
+  JR   Z,DOFOUT
+  DEC  (HL)        ;Fading in
+  RET  NZ
+  XOR  A
+  LD   (VFDIR),A
+  RET
+DOFOUT:
+  LD   A,(HL)
+  CP   3
+  JR   Z,DOFNEW
+  INC  (HL)
+  RET
+DOFNEW:
+  LD   A,(VLAST)
+  OR   A
+  JP   NZ,EXIT     ;Burn-in done
+  LD   A,(VNEXT)
+  JP   STSCN
+DOFAUT:
+  LD   A,(VMODE)
+  LD   HL,VHOLD
+  OR   (HL)
+  RET  NZ          ;STEP or HOLD
+  LD   HL,(VTICK)
+  LD   DE,(VDUR)
+  OR   A
+  SBC  HL,DE
+  RET  C
+  LD   A,(VSCENE)
+  INC  A
+  LD   B,A
+  LD   A,(VONCE)
+  OR   A
+  LD   A,B
+  JR   NZ,DOFONE
+  CP   NSHOW
+  JR   C,GOSCN
+  XOR  A
+  JR   GOSCN
+DOFONE:
+  CP   NSCENE
+  JR   C,GOSCN
+  LD   A,1
+  LD   (VLAST),A   ;Fade, then exit
+  XOR  A
+  JR   GOSCN
+
+;-------------------------------------
+;Start scene A: set it up, draw its
+;first frame and fade it in.
+;-------------------------------------
+STSCN:
+  LD   (VSCENE),A
+  CALL SCNENT
+  PUSH HL
+  POP  IX          ;IX = scene entry
+  LD   L,(IX+2)
+  LD   H,(IX+3)
+  LD   (VTICKP),HL
+  LD   L,(IX+6)
+  LD   H,0
+  ADD  HL,HL
+  ADD  HL,HL
+  ADD  HL,HL
+  ADD  HL,HL
+  ADD  HL,HL       ;x TICKU
+  LD   (VDUR),HL
+  LD   HL,0
+  LD   (VTICK),HL
+  XOR  A
+  LD   (VSFADE),A
+  LD   (VHOLD),A
+  LD   A,3
+  LD   (VFADE),A
+  LD   A,$FF
+  LD   (VFDIR),A
+  LD   A,FSTEP
+  LD   (VFCNT),A
+  CALL SEGSET
+  CALL MKLCD
+  CALL CLRFB
+  LD   A,(IX+7)
+  LD   (VPARAM),A
+  LD   L,(IX+0)
+  LD   H,(IX+1)
+  CALL JPHL        ;Scene init, A=arg
+  CALL DOTICK
+  LD   A,1
+  LD   (VCONV),A
+  RET
+
+;HL = scene table entry for VSCENE.
+SCNENT:
+  LD   A,(VSCENE)
+  LD   L,A
+  LD   H,0
+  ADD  HL,HL
+  ADD  HL,HL
+  ADD  HL,HL
+  LD   DE,SCNTAB
+  ADD  HL,DE
+  RET
+
+;-------------------------------------
+;SCAN: one constant-time frame. Each
+;row: blank, set R/G/B for a slice,
+;enable the row, wait, three times
+;(3, 9 and 36 units). A plane buffer
+;has 18 bytes per row: slices A/B/C
+;(R,G,B each) then 9 zero bytes.
+;Fading by n starts n slices later,
+;so level 3 shows as level 3-n. Same
+;timing at every fade.
+;When VCONV is set, the 36 unit wait
+;converts one FB row instead (same
+;time, padded), then the buffers swap
+;at the end of the frame.
+;-------------------------------------
+SCAN:
+  LD   A,(VSFADE)
+  LD   HL,VFADE
+  ADD  A,(HL)
+  CP   4
+  JR   C,SCAN1
+  LD   A,3
+SCAN1:
+  LD   B,A
+  ADD  A,A
+  ADD  A,B         ;x3
+  LD   L,A
+  LD   A,(VFRONT)
+  LD   H,A
+  LD   IX,FB
+  LD   IY,(VBACKP)
+  LD   D,SCNMSKST  ;Row bit
+  LD   C,ROWCNT
+SCROW:
+  XOR  A
+  OUT  (MXROW),A   ;Blank, no ghost
+  LD   A,(HL)
+  OUT  (MXRED),A
+  INC  L
+  LD   A,(HL)
+  OUT  (MXGREEN),A
+  INC  L
+  LD   A,(HL)
+  OUT  (MXBLUE),A
+  INC  L
+  LD   A,D
+  OUT  (MXROW),A
+  LD   B,3
+SCLA:
+  NOP
+  NOP
+  NOP
+  NOP
+  DEC  B
+  JP   NZ,SCLA
+  XOR  A
+  OUT  (MXROW),A
+  LD   A,(HL)
+  OUT  (MXRED),A
+  INC  L
+  LD   A,(HL)
+  OUT  (MXGREEN),A
+  INC  L
+  LD   A,(HL)
+  OUT  (MXBLUE),A
+  INC  L
+  LD   A,D
+  OUT  (MXROW),A
+  LD   B,9
+SCLB:
+  NOP
+  NOP
+  NOP
+  NOP
+  DEC  B
+  JP   NZ,SCLB
+  XOR  A
+  OUT  (MXROW),A
+  LD   A,(HL)
+  OUT  (MXRED),A
+  INC  L
+  LD   A,(HL)
+  OUT  (MXGREEN),A
+  INC  L
+  LD   A,(HL)
+  OUT  (MXBLUE),A
+  INC  L
+  LD   A,D
+  OUT  (MXROW),A
+  LD   A,(VCONV)
+  OR   A
+  JP   Z,SCWAIT
+;Convert FB row (IX) to back planes
+;(IY) in the shadow registers.
+;Planes: B'=R1 C'=R0 D'=G1 E'=G0
+;H'=B1 L'=B0. Slice A = b1 OR b0,
+;B = b1, C = b1 AND b0.
+  EXX
+  LD   A,(IX+0)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+1)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+2)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+3)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+4)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+5)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+6)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,(IX+7)
+  RRA
+  RL   L
+  RRA
+  RL   H
+  RRA
+  RL   E
+  RRA
+  RL   D
+  RRA
+  RL   C
+  RRA
+  RL   B
+  LD   A,B
+  OR   C
+  LD   (IY+0),A
+  LD   (IY+3),B
+  LD   A,B
+  AND  C
+  LD   (IY+6),A
+  LD   A,D
+  OR   E
+  LD   (IY+1),A
+  LD   (IY+4),D
+  LD   A,D
+  AND  E
+  LD   (IY+7),A
+  LD   A,H
+  OR   L
+  LD   (IY+2),A
+  LD   (IY+5),H
+  LD   A,H
+  AND  L
+  LD   (IY+8),A
+  LD   DE,8
+  ADD  IX,DE
+  LD   DE,18
+  ADD  IY,DE
+  EXX
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  NOP
+  JP   SCCEND
+SCWAIT:
+  LD   B,36
+SCLC:
+  NOP
+  NOP
+  NOP
+  NOP
+  DEC  B
+  JP   NZ,SCLC
+SCCEND:
+  XOR  A
+  OUT  (MXROW),A
+  LD   A,L
+  ADD  A,9         ;Skip zero bytes
+  LD   L,A
+  RLC  D
+  DEC  C
+  JP   NZ,SCROW
+  LD   A,(VCONV)
+  OR   A
+  RET  Z
+  XOR  A
+  LD   (VCONV),A
+  LD   A,(VFRONT)  ;Swap buffers
+  LD   B,A
+  LD   A,(VBACKP+1)
+  LD   (VFRONT),A
+  LD   A,B
+  LD   (VBACKP+1),A
+  RET
+
+;Blank the matrix and the 7-seg.
+MXOFF:
+  XOR  A
+  OUT  (MXROW),A
+  OUT  (MXRED),A
+  OUT  (MXGREEN),A
+  OUT  (MXBLUE),A
+  OUT  (DIGITS),A
+  OUT  (SEGS),A
+  RET
+
+;Leave: blank, restore interrupts and
+;return to whoever called the demo.
+EXIT:
+  CALL MXOFF
+  LD   SP,(VSAVSP)
+  EXX
+  POP  HL
+  POP  DE
+  POP  BC
+  EXX
+  POP  IY
+  POP  IX
+  LD   A,(VIFF)
+  OR   A
+  RET  Z
+  EI
+  RET
+
+;-------------------------------------
+;Fixed jobs between scans.
+;-------------------------------------
+;Two 7-seg digits, one per scan.
+SEGPMP:
+  XOR  A
+  OUT  (DIGITS),A
+  LD   HL,VSEG
+  LD   A,(HL)
+  XOR  1
+  LD   (HL),A
+  JR   NZ,SEGP1
+  LD   A,(VSEGL)
+  OUT  (SEGS),A
+  LD   A,$01       ;Rightmost digit
+  OUT  (DIGITS),A
+  RET
+SEGP1:
+  LD   A,(VSEGH)
+  OUT  (SEGS),A
+  LD   A,$02       ;Next digit left
+  OUT  (DIGITS),A
+  RET
+
+;Segment codes for scene number+1.
+SEGSET:
+  LD   A,(VSCENE)
+  INC  A
+  LD   B,0
+SEGS1:
+  CP   10
+  JR   C,SEGS2
+  SUB  10
+  INC  B
+  JR   SEGS1
+SEGS2:
+  LD   HL,SEGTB
+  CALL ADDHLA
+  LD   A,(HL)
+  LD   (VSEGL),A
+  LD   A,B
+  OR   A
+  JR   Z,SEGS3     ;No leading zero
+  LD   HL,SEGTB
+  CALL ADDHLA
+  LD   A,(HL)
+SEGS3:
+  LD   (VSEGH),A
+  RET
+
+;New key press into VKCODE.
+KEYCHK:
+  IN   A,(SIMP)
+  AND  KDAMASK     ;Z if key down
+  JR   NZ,KEYUP
+  LD   A,(VKEY)
+  OR   A
+  RET  NZ          ;Still held
+  INC  A
+  LD   (VKEY),A
+  IN   A,(KEYB)
+  AND  $1F
+  LD   (VKCODE),A
+  RET
+KEYUP:
+  XOR  A
+  LD   (VKEY),A
+  RET
+
+;Copy two LCDBUF chars to the LCD.
+;Fixed delays, no busy polling.
+LCDPMP:
+  CALL LCDP1
+LCDP1:
+  LD   A,(VLCDP)
+  CP   80
+  RET  NC          ;Up to date
+  LD   HL,LCDRTB
+  LD   B,4
+LCDP2:
+  CP   (HL)
+  INC  HL
+  JR   NZ,LCDP3
+  LD   C,A
+  LD   A,(HL)
+  OUT  (LCDINST),A ;Row address
+  CALL LCDDLY
+  LD   A,C
+LCDP3:
+  INC  HL
+  DJNZ LCDP2
+  LD   HL,LCDBUF
+  CALL ADDHLA
+  LD   A,(HL)
+  OUT  (LCDDATA),A
+  CALL LCDDLY
+  LD   HL,VLCDP
+  INC  (HL)
+  RET
+LCDDLY:
+  PUSH BC
+  LD   B,18        ;About 60 us
+LCDD1:
+  DJNZ LCDD1
+  POP  BC
+  RET
+
+;Build the LCD text and start the
+;pump. Row 1: number and mode, row 2
+;the scene name, rows 3-4 key help.
+MKLCD:
+  LD   HL,LCDTXT
+  LD   DE,LCDBUF
+  LD   BC,80
+  LDIR
+  LD   A,(VSCENE)
+  INC  A
+  LD   B,'0'-1
+MKL1:
+  INC  B
+  SUB  10
+  JR   NC,MKL1
+  ADD  A,'0'+10
+  LD   (LCDBUF+11),A
+  LD   A,B
+  LD   (LCDBUF+10),A
+  LD   HL,TXRUN
+  LD   A,(VMODE)
+  OR   A
+  JR   Z,MKL2
+  LD   HL,TXSTEP
+MKL2:
+  LD   A,(VHOLD)
+  OR   A
+  JR   Z,MKL3
+  LD   HL,TXHOLD
+MKL3:
+  LD   A,(VONCE)
+  OR   A
+  JR   Z,MKL4
+  LD   HL,TXBURN
+MKL4:
+  LD   DE,LCDBUF+16
+  LD   BC,4
+  LDIR
+  CALL SCNENT
+  LD   DE,4
+  ADD  HL,DE
+  LD   A,(HL)
+  INC  HL
+  LD   H,(HL)
+  LD   L,A
+  LD   DE,LCDBUF+20
+MKL5:
+  LD   A,(HL)
+  OR   A
+  JR   Z,MKL6
+  LD   (DE),A
+  INC  HL
+  INC  DE
+  JR   MKL5
+MKL6:
+  XOR  A
+  LD   (VLCDP),A
+  RET
+
+;-------------------------------------
+;Helpers
+;-------------------------------------
+;HL = HL + A
+ADDHLA:
+  ADD  A,L
+  LD   L,A
+  RET  NC
+  INC  H
+  RET
+
+;Random byte in A (xorshift, after
+;John Metcalf). Keeps HL.
+RAND:
+  PUSH HL
+  LD   HL,(VSEED)
+  LD   A,H
+  RRA
+  LD   A,L
+  RRA
+  XOR  H
+  LD   H,A
+  LD   A,L
+  RRA
+  LD   A,H
+  RRA
+  XOR  L
+  LD   L,A
+  XOR  H
+  LD   H,A
+  LD   (VSEED),HL
+  POP  HL
+  RET
+
+;A = rainbow colour A (any value).
+HUE:
+  PUSH DE
+  LD   D,HUEPG
+  LD   E,A
+  LD   A,(DE)
+  POP  DE
+  RET
+
+;Dim colour A by 3, 2 or 1 levels in
+;every channel. Keeps all but AF.
+DIM3:
+  CALL DIM1
+DIM2:
+  CALL DIM1
+DIM1:
+  PUSH DE
+  LD   D,DECTAB/256
+  LD   E,A
+  LD   A,(DE)
+  POP  DE
+  RET
+
+;Colour A at level E (0-3).
+LEVEL:
+  INC  E
+  DEC  E
+  JR   Z,LEVL0
+  BIT  1,E
+  JP   Z,DIM2      ;Level 1
+  BIT  0,E
+  RET  NZ          ;Level 3
+  JP   DIM1        ;Level 2
+LEVL0:
+  XOR  A
+  RET
+
+;Build DECTAB: each channel minus one,
+;stopping at zero.
+MKDEC:
+  LD   HL,DECTAB
+  LD   C,0
+MKD1:
+  LD   A,C
+  LD   B,A
+  AND  $30
+  JR   Z,MKD2
+  LD   A,B
+  SUB  $10
+  LD   B,A
+MKD2:
+  LD   A,B
+  AND  $0C
+  JR   Z,MKD3
+  LD   A,B
+  SUB  $04
+  LD   B,A
+MKD3:
+  LD   A,B
+  AND  $03
+  JR   Z,MKD4
+  DEC  B
+MKD4:
+  LD   (HL),B
+  INC  L
+  INC  C
+  LD   A,C
+  CP   64
+  JR   NZ,MKD1
+  RET
+
+;Build FONTIX: a glyph pointer for
+;each ASCII code 32-95, space if none.
+MKFONT:
+  LD   HL,FONTIX
+  LD   DE,FONTSP
+  LD   B,64
+MKF1:
+  LD   (HL),E
+  INC  HL
+  LD   (HL),D
+  INC  HL
+  DJNZ MKF1
+  LD   HL,FONT
+MKF2:
+  LD   A,(HL)
+  OR   A
+  RET  Z
+  INC  HL
+  SUB  32
+  ADD  A,A
+  LD   DE,FONTIX
+  EX   DE,HL
+  CALL ADDHLA
+  LD   (HL),E
+  INC  HL
+  LD   (HL),D
+  EX   DE,HL
+MKF3:
+  LD   A,(HL)      ;Skip columns
+  INC  HL
+  RLA
+  JR   NC,MKF3
+  JR   MKF2
+
+;Clear, fill or dim the whole FB.
+CLRFB:
+  XOR  A
+FILLFB:
+  LD   HL,FB
+  LD   B,64
+FILL1:
+  LD   (HL),A
+  INC  L
+  DJNZ FILL1
+  RET
+FADEFB:
+  LD   HL,FB
+  LD   D,DECTAB/256
+  LD   B,64
+FADE1:
+  LD   E,(HL)
+  LD   A,(DE)
+  LD   (HL),A
+  INC  L
+  DJNZ FADE1
+  RET
+
+;Count (HL) up to A, then back to 0
+;with Z set (NZ otherwise).
+EVERY:
+  INC  (HL)
+  CP   (HL)
+  JR   Z,EVROLL
+  RET  NC
+EVROLL:
+  LD   (HL),0
+  XOR  A
+  RET
+
+;=====================================
+;Scenes. Init gets A = argument, tick
+;draws one frame into FB. Both may
+;use any register except SP.
+;=====================================
+NOINIT:
+  RET
+
+;--- Title ---------------------------
+;Chunky 2-pixel strokes, one solid
+;colour per letter, scrolling. 8 rows
+;tall, no floor glow. Kept plain so
+;the show can build from here.
+TITINI:
+  LD   HL,TITDAT
+  LD   (TXP),HL
+  LD   HL,TBUF
+  LD   B,16
+  XOR  A
+TINI1:
+  LD   (HL),A
+  INC  HL
+  DJNZ TINI1
+  LD   (STC),A
+  RET
+
+TITTCK:
+  LD   HL,STC
+  LD   A,SCRSPD
+  CALL EVERY
+  JR   NZ,TIT1
+  CALL TITNXT      ;A=bits, B=colour
+  LD   C,A
+  PUSH BC
+  LD   HL,TBUF+1
+  LD   DE,TBUF
+  LD   BC,7
+  LDIR
+  POP  BC
+  LD   HL,TBUF+7
+  LD   (HL),C
+  PUSH BC
+  LD   HL,TCOL+1
+  LD   DE,TCOL
+  LD   BC,7
+  LDIR
+  POP  BC
+  LD   A,B
+  LD   (TCOL+7),A
+TIT1:
+  LD   HL,FB
+  LD   IX,TBUF
+  LD   IY,TCOL
+  LD   B,8         ;Columns
+TITX:
+  LD   C,(IX+0)    ;Bits
+  LD   D,(IY+0)    ;Colour
+  LD   E,8         ;Rows
+TITY:
+  SRL  C
+  LD   A,0
+  JR   NC,TITY1
+  LD   A,D
+TITY1:
+  LD   (HL),A
+  LD   A,L
+  ADD  A,8
+  LD   L,A
+  DEC  E
+  JR   NZ,TITY
+  LD   A,L
+  SUB  63          ;Next column top
+  LD   L,A
+  INC  IX
+  INC  IY
+  DJNZ TITX
+  RET
+
+;Next title column: A = bits, B =
+;colour. After TITEND, stay blank so
+;the letters do not repeat.
+TITNXT:
+  LD   HL,(TXP)
+  LD   DE,TITEND
+  OR   A
+  SBC  HL,DE
+  LD   HL,(TXP)
+  JR   C,TITN1     ;Still in stream
+  XOR  A           ;Off the end
+  LD   B,A
+  RET
+TITN1:
+  LD   A,(HL)
+  INC  HL
+  LD   B,(HL)
+  INC  HL
+  LD   (TXP),HL
+  RET
+
+;--- Scrolling text -----------------
+;Rainbow bands through the letters.
+;Used for the closing message.
+TXTINI:
+  LD   (TMOD),A
+  LD   HL,MSG2
+  LD   (TXP),HL
+  LD   (TXB),HL
+  LD   HL,GLP
+  LD   B,12
+  XOR  A
+TXI2:
+  LD   (HL),A
+  INC  HL
+  DJNZ TXI2
+  RET
+
+TXTTCK:
+  LD   HL,STC
+  LD   A,SCRSPD
+  CALL EVERY
+  JR   NZ,TXT1
+  CALL NXTCOL
+  LD   HL,TBUF+1
+  LD   DE,TBUF
+  LD   BC,7
+  LDIR
+  LD   (TBUF+7),A
+TXT1:
+  LD   A,(VTICK)
+  SRL  A
+  LD   (TW),A
+  LD   HL,FB
+  LD   IX,TBUF
+  LD   D,HUEPG
+TXCOL:
+  LD   C,(IX+0)    ;Column bits
+  LD   A,(TMOD)
+  OR   A
+  JR   NZ,TXCB
+  LD   A,(TW)      ;Diagonal rainbow
+  SUB  L
+  LD   E,A
+  LD   B,7
+TXD1:
+  SRL  C
+  LD   A,0
+  JR   NC,TXD2
+  LD   A,(DE)
+TXD2:
+  LD   (HL),A
+  DEC  E
+  LD   A,L
+  ADD  A,8
+  LD   L,A
+  DJNZ TXD1
+  JR   TXFL
+TXCB:
+  LD   A,(TW)      ;Row bands
+  SRL  A
+  LD   E,A
+  LD   B,7
+TXB1:
+  SRL  C
+  LD   A,0
+  JR   NC,TXB2
+  LD   A,(DE)
+TXB2:
+  LD   (HL),A
+  INC  E
+  INC  E
+  LD   A,L
+  ADD  A,8
+  LD   L,A
+  DJNZ TXB1
+TXFL:
+  LD   A,L         ;Dim floor glow
+  AND  7
+  ADD  A,A
+  LD   E,A
+  LD   A,(TW)
+  ADD  A,E
+  LD   E,A
+  LD   A,(DE)
+  CALL DIM2
+  LD   (HL),A
+  LD   A,L
+  SUB  55          ;Next column top
+  LD   L,A
+  INC  IX
+  BIT  3,L
+  JR   Z,TXCOL
+  RET
+
+;Next text column into A (0 = gap).
+NXTCOL:
+  LD   HL,GAP
+  LD   A,(HL)
+  OR   A
+  JR   Z,NXC1
+  LD   (HL),0
+  XOR  A
+  RET
+NXC1:
+  LD   HL,(GLP)
+  LD   A,H
+  OR   L
+  JR   NZ,NXC4
+  LD   HL,(TXP)
+  LD   A,(HL)
+  OR   A
+  JR   NZ,NXC2
+  LD   HL,(TXB)    ;Wrap round
+  LD   A,(HL)
+NXC2:
+  INC  HL
+  LD   (TXP),HL
+  CP   'a'
+  JR   C,NXC3
+  SUB  32          ;Upper case
+NXC3:
+  SUB  32
+  CP   64
+  JR   C,NXC3A
+  XOR  A           ;Unknown: space
+NXC3A:
+  ADD  A,A
+  LD   HL,FONTIX
+  CALL ADDHLA
+  LD   A,(HL)
+  INC  HL
+  LD   H,(HL)
+  LD   L,A
+NXC4:
+  LD   A,(HL)
+  INC  HL
+  LD   (GLP),HL
+  BIT  7,A
+  RET  Z
+  AND  $7F         ;Last column
+  LD   HL,0
+  LD   (GLP),HL
+  LD   HL,GAP
+  LD   (HL),1
+  RET
+
+;--- Radar ---------------------------
+;Colour-wheel fan out, fan in, then a
+;green radar sweep with a fading trail
+;and red blips that glow and fade.
+;A colour per angle goes in ACOL, then
+;each pixel looks up its angle.
+RANG     EQU  SV+0
+RPH      EQU  SV+1
+RSUB     EQU  SV+2
+;32 bytes
+ACOL     EQU  SV+$20
+ACOLLO   EQU  $60  ;Its low byte
+
+RADTCK:
+  LD   HL,RSUB
+  LD   A,(RPH)
+  CP   2
+  LD   A,1
+  JR   C,RAD0
+  LD   A,2         ;Sweep half speed
+RAD0:
+  CALL EVERY
+  JR   NZ,RAD2
+  LD   HL,RANG
+  INC  (HL)
+  BIT  5,(HL)
+  JR   Z,RAD2
+  LD   (HL),0
+  LD   HL,RPH
+  INC  (HL)
+  LD   A,(HL)
+  CP   5
+  JR   C,RAD2
+  LD   (HL),0
+RAD2:
+  LD   HL,ACOL
+  LD   A,(RANG)
+  LD   B,A         ;B = arm angle
+  LD   C,0         ;C = angle
+  LD   D,HUEPG
+  LD   A,(RPH)
+  CP   2
+  JR   NC,RADS1
+  OR   A
+  JR   NZ,RADI1
+RADF1:
+  LD   A,B         ;Fan out: lit up to
+  CP   C           ;and on the arm
+  LD   A,0
+  JR   C,RADF2
+  LD   A,C
+  SRL  A
+  LD   E,A
+  LD   A,(DE)
+RADF2:
+  LD   (HL),A
+  INC  L
+  INC  C
+  BIT  5,C
+  JR   Z,RADF1
+  JR   RADPX
+RADI1:
+  LD   A,C         ;Fan in: lit from
+  CP   B           ;the arm on
+  LD   A,0
+  JR   C,RADI2
+  LD   A,C
+  SRL  A
+  LD   E,A
+  LD   A,(DE)
+RADI2:
+  LD   (HL),A
+  INC  L
+  INC  C
+  BIT  5,C
+  JR   Z,RADI1
+  JR   RADPX
+RADS1:
+  LD   A,B         ;Sweep: trail by
+  SUB  C           ;angle behind arm
+  AND  $1F
+  LD   E,$2E       ;Arm white-green
+  JR   Z,RADS2
+  LD   E,CGREEN
+  CP   2
+  JR   C,RADS2
+  LD   E,$08
+  CP   4
+  JR   C,RADS2
+  LD   E,$04
+  CP   8
+  JR   C,RADS2
+  LD   E,0
+RADS2:
+  LD   (HL),E
+  INC  L
+  INC  C
+  BIT  5,C
+  JR   Z,RADS1
+RADPX:
+  LD   DE,ANGTAB
+  LD   HL,FB
+  LD   B,ACOL/256
+RADP:
+  LD   A,(DE)
+  OR   ACOLLO
+  LD   C,A
+  LD   A,(BC)
+  LD   (HL),A
+  INC  DE
+  INC  L
+  BIT  6,L
+  JR   Z,RADP
+  LD   A,(RPH)
+  CP   2
+  RET  C
+  LD   IX,BLIPS    ;Blips glow, fade
+  LD   B,4
+RADB:
+  LD   L,(IX+0)
+  LD   A,(HL)
+  OR   A
+  JR   NZ,RADBN
+  PUSH HL
+  LD   HL,ANGTAB
+  LD   A,(IX+0)
+  CALL ADDHLA
+  LD   C,(HL)
+  POP  HL
+  LD   A,(RANG)
+  SUB  C
+  AND  $1F
+  CP   12
+  LD   A,CRED
+  JR   C,RADB1
+  LD   A,$20
+RADB1:
+  LD   (HL),A
+RADBN:
+  INC  IX
+  DJNZ RADB
+  RET
+
+;--- Box zoom ------------------------
+;Squares: a bright ring with a fading
+;trail zooms out then in, then rainbow
+;rings flow out then in. One colour
+;per ring, then each row is drawn
+;from the four ring colours.
+BOXTCK:
+  LD   HL,(VTICK)
+  LD   A,L
+  SRL  A
+  SRL  A
+  LD   (SV+0),A    ;Ring position
+  ADD  HL,HL
+  ADD  HL,HL
+  LD   A,H
+  LD   (SV+1),A    ;Phase count
+  LD   C,0         ;Ring
+BXR:
+  LD   A,(SV+1)
+  LD   D,A
+  BIT  1,D
+  JR   NZ,BXRB
+  LD   A,(SV+0)
+  BIT  0,D
+  JR   NZ,BXI
+  SUB  C           ;Out: pos-ring
+  JR   BXL
+BXI:
+  ADD  A,C         ;In: pos+ring
+BXL:
+  AND  3
+  CPL
+  AND  3
+  LD   E,A         ;Level 3 - n
+  LD   A,D
+  SRL  A
+  SRL  A
+  LD   B,A
+  ADD  A,A
+  ADD  A,A
+  ADD  A,B         ;Hue per pass
+  CALL HUE
+  CALL LEVEL
+  JR   BXS
+BXRB:
+  LD   A,C
+  ADD  A,A
+  LD   E,A
+  LD   A,(SV+0)
+  BIT  0,D
+  JR   NZ,BXRI
+  SUB  E
+  JR   BXRH
+BXRI:
+  ADD  A,E
+BXRH:
+  CALL HUE
+BXS:
+  LD   HL,SV+4
+  LD   B,A
+  LD   A,L
+  ADD  A,C
+  LD   L,A
+  LD   (HL),B
+  INC  C
+  BIT  2,C
+  JR   Z,BXR
+  LD   HL,FB
+  LD   IX,RINGT
+  LD   A,8
+  LD   (VCNT),A
+BXROW:
+  LD   A,(SV+7)
+  LD   B,A
+  LD   A,(SV+6)
+  LD   C,A
+  LD   A,(SV+5)
+  LD   D,A
+  LD   A,(SV+4)
+  LD   E,A
+  LD   A,(IX+0)    ;Row ring
+  CP   1
+  JR   C,BXW
+  LD   E,D
+  CP   2
+  JR   C,BXW
+  LD   E,C
+  LD   D,C
+  CP   3
+  JR   C,BXW
+  LD   E,B
+  LD   D,B
+  LD   C,B
+BXW:
+  LD   (HL),B
+  INC  L
+  LD   (HL),C
+  INC  L
+  LD   (HL),D
+  INC  L
+  LD   (HL),E
+  INC  L
+  LD   (HL),E
+  INC  L
+  LD   (HL),D
+  INC  L
+  LD   (HL),C
+  INC  L
+  LD   (HL),B
+  INC  L
+  INC  IX
+  LD   A,(VCNT)
+  DEC  A
+  LD   (VCNT),A
+  JR   NZ,BXROW
+  RET
+
+;--- Wipes ---------------------------
+;Eight directions, a dim leading edge
+;and a white line ahead of each new
+;colour.
+WTYP     EQU  SV+0
+WPOS     EQU  SV+1
+WNEW     EQU  SV+2
+WOLD     EQU  SV+3
+WHUE     EQU  SV+4
+WSUB     EQU  SV+5
+
+WIPINI:
+  XOR  A
+  LD   (WTYP),A
+  LD   (WPOS),A
+  LD   (WOLD),A
+  LD   (WHUE),A
+  LD   (WSUB),A
+  LD   A,CRED
+  LD   (WNEW),A
+  RET
+
+WIPTCK:
+  LD   HL,WSUB
+  LD   A,2
+  CALL EVERY
+  JR   NZ,WIP1
+  LD   HL,WPOS
+  INC  (HL)
+  LD   A,(HL)
+  CP   18
+  JR   C,WIP1
+  LD   (HL),0
+  LD   A,(WNEW)
+  LD   (WOLD),A
+  LD   HL,WHUE
+  LD   A,(HL)
+  ADD  A,5
+  LD   (HL),A
+  CALL HUE
+  LD   (WNEW),A
+  LD   HL,WTYP
+  LD   A,(HL)
+  INC  A
+  AND  7
+  LD   (HL),A
+WIP1:
+  LD   A,(WTYP)
+  LD   B,A
+  ADD  A,A
+  ADD  A,B
+  LD   HL,WIPTB
+  CALL ADDHLA
+  PUSH HL
+  POP  IX          ;ax, ay, start
+  LD   HL,FB
+  LD   E,(IX+2)    ;Row start metric
+  LD   C,8
+WIPY:
+  LD   D,E
+  LD   B,8
+WIPX:
+  LD   A,(WPOS)
+  SUB  D           ;pos - metric
+  JP   M,WIPOLD
+  CP   2
+  JR   NC,WIPNEW
+  OR   A
+  LD   A,CWHITE
+  JR   NZ,WIPSET
+  LD   A,(WNEW)
+  CALL DIM2
+  JR   WIPSET
+WIPNEW:
+  LD   A,(WNEW)
+  JR   WIPSET
+WIPOLD:
+  LD   A,(WOLD)
+WIPSET:
+  LD   (HL),A
+  INC  L
+  LD   A,D
+  ADD  A,(IX+0)
+  LD   D,A
+  DJNZ WIPX
+  LD   A,E
+  ADD  A,(IX+1)
+  LD   E,A
+  DEC  C
+  JR   NZ,WIPY
+  RET
+
+;--- Spiral --------------------------
+;Rainbow spiral winds in with a white
+;head, holds, then unwinds outward.
+SPC      EQU  SV+0
+SPOFF    EQU  SV+1
+
+SPITCK:
+  LD   HL,SPC
+  LD   A,(HL)
+  INC  A
+  CP   136
+  JR   C,SPI1
+  LD   A,(SPOFF)
+  ADD  A,3
+  LD   (SPOFF),A
+  XOR  A
+SPI1:
+  LD   (HL),A
+  LD   B,A         ;B = limit
+  CP   64
+  JR   C,SPI2
+  LD   B,64
+  CP   72
+  JR   C,SPI2
+  LD   A,135
+  SUB  (HL)
+  LD   B,A
+SPI2:
+  LD   IX,SPIRTB
+  LD   H,FB/256
+  LD   D,HUEPG
+  LD   A,(SPOFF)
+  LD   E,A         ;Hue, +1 per 4
+  LD   C,0         ;Index
+SPILP:
+  LD   L,(IX+0)
+  LD   A,C
+  CP   B
+  JR   NC,SPIOFF
+  INC  A
+  CP   B
+  JR   NZ,SPICOL
+  LD   A,B         ;Head, unless full
+  CP   64
+  LD   A,CWHITE
+  JR   NZ,SPISET
+SPICOL:
+  LD   A,(DE)
+  JR   SPISET
+SPIOFF:
+  XOR  A
+SPISET:
+  LD   (HL),A
+  INC  IX
+  INC  C
+  LD   A,C
+  AND  3
+  JR   NZ,SPI3
+  INC  E
+SPI3:
+  BIT  6,C
+  JR   Z,SPILP
+  RET
+
+;--- Digital rain --------------------
+;Matrix-style green rain: white-green
+;heads, tails fading through the green
+;levels, random columns and speeds.
+NDROP    EQU  9
+;Drop: Y low, Y high (signed), speed,
+;length 4-7, column.
+
+RAIINI:
+  LD   IX,SV
+  LD   B,NDROP
+RAI1:
+  PUSH BC
+  CALL DROPNW
+  CALL RAND
+  AND  $0F
+  NEG
+  LD   (IX+1),A    ;Stagger the start
+  LD   DE,5
+  ADD  IX,DE
+  POP  BC
+  DJNZ RAI1
+  RET
+
+;New drop at IX, just above the top.
+DROPNW:
+  XOR  A
+  LD   (IX+0),A
+  CALL RAND
+  AND  $03
+  NEG
+  DEC  A
+  LD   (IX+1),A
+  CALL RAND
+  AND  $07
+  LD   HL,SPDTAB
+  CALL ADDHLA
+  LD   A,(HL)
+  LD   (IX+2),A
+  CALL RAND
+  AND  $03
+  ADD  A,4
+  LD   (IX+3),A
+  CALL RAND
+  AND  $07
+  LD   (IX+4),A
+  RET
+
+RAITCK:
+  CALL CLRFB
+  LD   IX,SV
+  LD   B,NDROP
+RAILP:
+  PUSH BC
+  LD   A,(IX+0)
+  ADD  A,(IX+2)
+  LD   (IX+0),A
+  JR   NC,RAI2
+  INC  (IX+1)
+RAI2:
+  LD   A,(IX+1)
+  SUB  (IX+3)
+  JP   M,RAI3
+  CP   8
+  JR   C,RAI3
+  CALL DROPNW      ;Tail has gone
+RAI3:
+  LD   A,(IX+3)    ;Tail colours
+  SUB  4
+  ADD  A,A
+  ADD  A,A
+  ADD  A,A
+  LD   HL,TAILT
+  CALL ADDHLA
+  EX   DE,HL       ;DE = colour list
+  LD   C,(IX+1)    ;C = row
+  LD   B,(IX+3)
+  LD   A,C
+  ADD  A,A
+  ADD  A,A
+  ADD  A,A
+  ADD  A,(IX+4)
+  LD   L,A
+  LD   H,FB/256
+RAIK:
+  LD   A,C
+  CP   8
+  JR   NC,RAISK    ;Off screen
+  LD   A,(DE)
+  CP   (HL)
+  JR   C,RAISK     ;Keep brighter
+  LD   (HL),A
+RAISK:
+  INC  DE
+  LD   A,L
+  SUB  8           ;Row above
+  LD   L,A
+  DEC  C
+  DJNZ RAIK
+  LD   A,(IX+1)    ;Head flicker
+  CP   8
+  JR   NC,RAINX
+  ADD  A,A
+  ADD  A,A
+  ADD  A,A
+  ADD  A,(IX+4)
+  LD   L,A
+  LD   A,R         ;Cheap flicker
+  AND  $03
+  JR   NZ,RAINX
+  LD   (HL),CWHITE
+RAINX:
+  LD   DE,5
+  ADD  IX,DE
+  POP  BC
+  DJNZ RAILP
+  RET
+
+;--- Twinkle -------------------------
+;Random white and coloured sparkles
+;that fade out.
+TWKTCK:
+  LD   HL,SV+0
+  LD   A,3
+  CALL EVERY
+  CALL Z,FADEFB
+  CALL RAND
+  RRA
+  RET  C
+  CALL RAND
+  AND  $3F
+  LD   L,A
+  LD   H,FB/256
+  CALL RAND
+  LD   B,A
+  AND  $03
+  LD   A,CWHITE
+  JR   NZ,TWK1
+  LD   A,B
+  RRA
+  RRA
+  CALL HUE
+TWK1:
+  LD   (HL),A
+  RET
+
+;--- Warp starfield ------------------
+;Stars fly out from the centre,
+;speeding up and brightening, with
+;streak trails.
+NSTAR    EQU  8
+;Star: X, Y (1/16 pixel), VX, VY, AX,
+;AY.
+WRPINI:
+  LD   IX,SV
+  LD   B,NSTAR
+WRI1:
+  PUSH BC
+  CALL STARNW
+  CALL RAND
+  AND  $0F
+  JR   Z,WRI3
+  LD   B,A
+WRI2:
+  PUSH BC
+  CALL STARMV      ;Stagger them
+  POP  BC
+  DJNZ WRI2
+WRI3:
+  LD   DE,6
+  ADD  IX,DE
+  POP  BC
+  DJNZ WRI1
+  RET
+
+STARNW:
+  CALL RAND
+  AND  $0F
+  ADD  A,$38
+  LD   (IX+0),A
+  CALL RAND
+  AND  $0F
+  ADD  A,$38
+  LD   (IX+1),A
+  CALL RAND
+  AND  $0F
+  ADD  A,A
+  LD   HL,DIRTAB
+  CALL ADDHLA
+  LD   A,(HL)
+  LD   (IX+4),A
+  LD   (IX+2),A
+  INC  HL
+  LD   A,(HL)
+  LD   (IX+5),A
+  LD   (IX+3),A
+  RET
+
+;Move star IX, new star if it left.
+STARMV:
+  LD   A,(IX+2)
+  ADD  A,(IX+4)
+  LD   (IX+2),A
+  ADD  A,(IX+0)
+  LD   (IX+0),A
+  LD   A,(IX+3)
+  ADD  A,(IX+5)
+  LD   (IX+3),A
+  ADD  A,(IX+1)
+  LD   (IX+1),A
+  OR   (IX+0)
+  RET  P           ;Both 0-127
+  JR   STARNW
+
+WRPTCK:
+  CALL FADEFB
+  LD   IX,SV
+  LD   B,NSTAR
+WRPLP:
+  PUSH BC
+  CALL STARMV
+  LD   A,(IX+1)
+  AND  $70
+  RRCA
+  LD   L,A
+  LD   A,(IX+0)
+  RRCA
+  RRCA
+  RRCA
+  RRCA
+  AND  $07
+  OR   L
+  LD   L,A
+  LD   H,FB/256
+  LD   A,(IX+2)    ;Speed sets level
+  CALL ABSA
+  LD   B,A
+  LD   A,(IX+3)
+  CALL ABSA
+  ADD  A,B
+  LD   B,$15
+  CP   7
+  JR   C,WRP1
+  LD   B,$2A
+  CP   14
+  JR   C,WRP1
+  LD   B,CWHITE
+WRP1:
+  LD   A,B
+  CP   (HL)
+  JR   C,WRP2
+  LD   (HL),A
+WRP2:
+  LD   DE,6
+  ADD  IX,DE
+  POP  BC
+  DJNZ WRPLP
+  RET
+
+ABSA:
+  OR   A
+  RET  P
+  NEG
+  RET
+
+;--- Bouncing balls ------------------
+;Red, green and blue balls under
+;gravity with fading trails. Where
+;they cross the colours add.
+BSUB     EQU  SV+15
+
+BALINI:
+  LD   HL,BALL0
+  LD   DE,SV
+  LD   BC,16
+  LDIR
+  RET
+
+BALTCK:
+  LD   HL,BSUB
+  LD   A,2
+  CALL EVERY
+  PUSH AF
+  CALL Z,FADEFB
+  POP  AF
+  LD   IX,SV
+  LD   B,3
+BALLP:
+  PUSH BC
+  JR   NZ,BAL1
+  INC  (IX+3)      ;Gravity
+BAL1:
+  PUSH AF
+  LD   A,(IX+0)
+  ADD  A,(IX+2)
+  JP   P,BAL2
+  LD   A,(IX+2)    ;Wall: bounce
+  NEG
+  LD   (IX+2),A
+  LD   A,(IX+0)
+BAL2:
+  LD   (IX+0),A
+  LD   A,(IX+1)
+  ADD  A,(IX+3)
+  JP   P,BAL3
+  LD   A,(IX+3)    ;Floor or top
+  NEG
+  LD   (IX+3),A
+  LD   A,(IX+1)
+BAL3:
+  LD   (IX+1),A
+  AND  $70
+  RRCA
+  LD   L,A
+  LD   A,(IX+0)
+  RRCA
+  RRCA
+  RRCA
+  RRCA
+  AND  $07
+  OR   L
+  LD   L,A
+  LD   H,FB/256
+  LD   A,(HL)
+  OR   (IX+4)
+  LD   (HL),A
+  LD   DE,5
+  ADD  IX,DE
+  POP  AF
+  POP  BC
+  DJNZ BALLP
+  RET
+
+;--- Plasma --------------------------
+;Three moving sine waves summed and
+;mapped through the rainbow. Even
+;ticks work out the waves and draw
+;rows 0-3, odd ticks rows 4-7.
+;SV+0 x terms, +8 y terms, +16
+;diagonal terms (15), +31 drift.
+PLATCK:
+  LD   A,(VTICK)
+  SRL  A
+  LD   C,A         ;t
+  LD   B,4
+  JR   C,PLAGO     ;Odd: bottom half
+  LD   IX,SV
+  LD   B,8
+  LD   E,C         ;x wave
+PLA1:
+  LD   A,E
+  CALL SIN
+  LD   (IX+0),A
+  INC  IX
+  LD   A,E
+  ADD  A,3
+  LD   E,A
+  DJNZ PLA1
+  LD   B,8
+  LD   A,C
+  SRL  A
+  LD   E,A         ;y wave
+PLA2:
+  LD   A,E
+  CALL SIN
+  LD   (IX+0),A
+  INC  IX
+  LD   A,E
+  ADD  A,4
+  LD   E,A
+  DJNZ PLA2
+  LD   B,15
+  XOR  A
+  SUB  C
+  LD   E,A         ;Diagonal wave
+PLA3:
+  LD   A,E
+  CALL SIN
+  LD   (IX+0),A
+  INC  IX
+  LD   A,E
+  ADD  A,2
+  LD   E,A
+  DJNZ PLA3
+  LD   A,C
+  AND  $FC         ;Palette drift x4
+  LD   (SV+31),A
+PLAGO:
+  LD   A,B         ;B = first row
+  LD   (VCNT),A
+  ADD  A,A
+  ADD  A,A
+  ADD  A,A
+  LD   E,A
+  LD   D,FB/256
+  PUSH DE
+  POP  IY          ;FB row pointer
+PLAY:
+  LD   A,(VCNT)
+  LD   C,A
+  LD   IX,SV
+  LD   DE,SV+16
+  ADD  A,E
+  LD   E,A
+  LD   HL,SV+8
+  LD   A,L
+  ADD  A,C
+  LD   L,A
+  LD   A,(HL)      ;y term
+  LD   HL,SV+31
+  ADD  A,(HL)
+  LD   B,A
+  LD   H,HUEPG
+  LD   C,8
+PLAX:
+  LD   A,(DE)
+  ADD  A,(IX+0)
+  ADD  A,B
+  SRL  A
+  SRL  A
+  LD   L,A
+  LD   A,(HL)
+  LD   (IY+0),A
+  INC  IY
+  INC  DE
+  INC  IX
+  DEC  C
+  JR   NZ,PLAX
+  LD   HL,VCNT
+  INC  (HL)
+  LD   A,(HL)
+  AND  3
+  JR   NZ,PLAY
+  RET
+
+;A = sine step A (0-31 wraps), 0-15.
+SIN:
+  AND  $1F
+  OR   SINLO
+  PUSH DE
+  LD   D,PALPG
+  LD   E,A
+  LD   A,(DE)
+  POP  DE
+  RET
+
+;--- 64 colours ----------------------
+;Red, green and blue each follow their
+;own wave, so all 64 colours turn up.
+;Halves on alternate ticks as plasma.
+RGBTCK:
+  LD   A,(VTICK)
+  SRL  A
+  LD   C,A
+  LD   B,4
+  JR   C,RGBGO
+  LD   IX,SV
+  LD   B,8
+  LD   E,C
+RGB1:
+  LD   A,E         ;Red across
+  CALL SIN
+  AND  $0C
+  ADD  A,A
+  ADD  A,A
+  LD   (IX+0),A
+  INC  IX
+  LD   A,E
+  ADD  A,3
+  LD   E,A
+  DJNZ RGB1
+  LD   B,8
+  XOR  A
+  SUB  C
+  LD   E,A
+RGB2:
+  LD   A,E         ;Green down
+  CALL SIN
+  AND  $0C
+  LD   (IX+0),A
+  INC  IX
+  LD   A,E
+  ADD  A,3
+  LD   E,A
+  DJNZ RGB2
+  LD   B,15
+  LD   A,C
+  SRL  A
+  LD   E,A
+RGB3:
+  LD   A,E         ;Blue diagonal
+  CALL SIN
+  RRCA
+  RRCA
+  AND  $03
+  LD   (IX+0),A
+  INC  IX
+  LD   A,E
+  ADD  A,3
+  LD   E,A
+  DJNZ RGB3
+RGBGO:
+  LD   C,B         ;First row
+  LD   A,B
+  ADD  A,A
+  ADD  A,A
+  ADD  A,A
+  LD   L,A
+  LD   H,FB/256
+RGBY:
+  LD   IX,SV
+  LD   DE,SV+16
+  LD   A,E
+  ADD  A,C
+  LD   E,A
+  PUSH HL
+  LD   HL,SV+8
+  LD   A,L
+  ADD  A,C
+  LD   L,A
+  LD   B,(HL)
+  POP  HL
+RGBX:
+  LD   A,(DE)
+  OR   (IX+0)
+  OR   B
+  LD   (HL),A
+  INC  DE
+  INC  IX
+  INC  L
+  LD   A,L
+  AND  $07
+  JR   NZ,RGBX
+  INC  C
+  LD   A,C
+  AND  3
+  JR   NZ,RGBY
+  RET
+
+;--- Fire ----------------------------
+;Heat rises from a random hot row
+;below the screen, spreads and cools.
+;10 x 9 heat map, zero side columns.
+;Even ticks: new source row, rows
+;0-3, odd ticks rows 4-7.
+HEAT     EQU  SV
+
+FIRTCK:
+  LD   A,(VTICK)
+  RRA
+  JR   C,FIRODD
+  LD   HL,HEAT+81  ;Source row
+  LD   B,8
+FIR1:
+  CALL RAND
+  CP   $90
+  LD   A,15
+  JR   C,FIR2
+  CALL RAND
+  AND  $07
+FIR2:
+  LD   (HL),A
+  INC  HL
+  DJNZ FIR1
+  LD   IX,HEAT+1
+  LD   IY,FB
+  JR   FIRGO
+FIRODD:
+  LD   IX,HEAT+41
+  LD   IY,FB+32
+FIRGO:
+  LD   H,PALPG
+  LD   C,4
+FIRY:
+  CALL RAND
+  LD   D,A         ;Cooling bits
+  LD   B,8
+FIRX:
+  LD   A,(IX+9)
+  ADD  A,(IX+11)
+  ADD  A,(IX+10)
+  ADD  A,(IX+10)
+  SRL  A
+  SRL  A
+  SRL  D
+  SBC  A,1         ;Cool by 1 or 2
+  JR   NC,FIR3
+  XOR  A
+FIR3:
+  LD   (IX+0),A
+  OR   FIRELO
+  LD   L,A
+  LD   A,(HL)
+  LD   (IY+0),A
+  INC  IY
+  INC  IX
+  DJNZ FIRX
+  INC  IX
+  INC  IX
+  DEC  C
+  JR   NZ,FIRY
+  RET
+
+FIRINI:
+  LD   HL,HEAT
+  LD   B,90
+  XOR  A
+FIRI1:
+  LD   (HL),A
+  INC  HL
+  DJNZ FIRI1
+  RET
+
+;--- Colour cycle --------------------
+;Rainbow diagonals that swap direction,
+;breathing through the fade levels.
+CYCTCK:
+  LD   HL,(VTICK)
+  LD   A,L
+  RRCA
+  RRCA
+  RRCA
+  AND  $07
+  PUSH HL
+  LD   HL,BRTAB
+  CALL ADDHLA
+  LD   A,(HL)
+  LD   (VSFADE),A
+  POP  HL
+  LD   C,1
+  BIT  7,L
+  JR   Z,CYC0
+  LD   C,-1        ;Other direction
+CYC0:
+  LD   A,L
+  SRL  A
+  LD   E,A         ;Hue offset
+  LD   D,HUEPG
+  LD   HL,FB
+CYCY:
+  PUSH DE
+CYCX:
+  LD   A,(DE)
+  LD   (HL),A
+  INC  L
+  LD   A,E
+  ADD  A,C
+  LD   E,A
+  LD   A,L
+  AND  7
+  JR   NZ,CYCX
+  POP  DE
+  INC  E
+  BIT  6,L
+  JR   Z,CYCY
+  RET
+
+;--- Heartbeat -----------------------
+HRTTCK:
+  LD   HL,SV+0
+  LD   A,48
+  CALL EVERY
+  LD   A,(HL)
+  LD   HL,HEARTB
+  LD   C,CRED
+  CP   5
+  JR   C,HRT1
+  CP   10
+  JR   C,HRT0
+  CP   15
+  JR   C,HRT1
+HRT0:
+  LD   HL,HEARTS
+  LD   C,$20
+HRT1:
+  LD   DE,FB
+  LD   B,8
+HRTY:
+  PUSH BC
+  LD   A,(HL)
+  INC  HL
+  LD   B,8
+HRTX:
+  RLA
+  PUSH AF
+  LD   A,0
+  JR   NC,HRT2
+  LD   A,C
+HRT2:
+  LD   (DE),A
+  INC  E
+  POP  AF
+  DJNZ HRTX
+  POP  BC
+  DJNZ HRTY
+  LD   A,(FB+9)    ;Highlight
+  CP   CRED
+  RET  NZ
+  LD   A,$3A
+  LD   (FB+9),A
+  RET
+
+;--- Hold scenes for checking --------
+;Solid colour, arg = colour. White is
+;every LED at full duty: use it to
+;check power draw.
+SOLINI:
+  LD   (SV+0),A
+  RET
+SOLTCK:
+  LD   A,(SV+0)
+  JP   FILLFB
+
+;Levels 0-3 across (pairs), rows
+;white, red, green, blue. Drawn once.
+LEVINI:
+  LD   HL,FB
+  LD   C,0
+LEVY:
+  LD   A,C
+  SRL  A
+  PUSH HL
+  LD   HL,WLKCOL
+  CALL ADDHLA
+  LD   D,(HL)
+  POP  HL
+  LD   B,0
+LEVX:
+  LD   A,B
+  SRL  A
+  LD   E,A
+  LD   A,D
+  CALL LEVEL
+  LD   (HL),A
+  INC  L
+  INC  B
+  BIT  3,B
+  JR   Z,LEVX
+  INC  C
+  BIT  3,C
+  JR   Z,LEVY
+  RET
+
+;A lit row walks down, then a column
+;across: white, red, green, blue.
+WLKTCK:
+  CALL CLRFB
+  LD   HL,(VTICK)
+  ADD  HL,HL
+  LD   A,H
+  AND  $03
+  LD   DE,WLKCOL
+  EX   DE,HL
+  CALL ADDHLA
+  LD   C,(HL)      ;Colour
+  LD   A,E
+  RRCA
+  RRCA
+  RRCA
+  RRCA
+  AND  $0F         ;Step 0-15
+  LD   HL,FB
+  CP   8
+  JR   NC,WLKC
+  ADD  A,A
+  ADD  A,A
+  ADD  A,A
+  LD   L,A
+  LD   B,8
+WLKR:
+  LD   (HL),C
+  INC  L
+  DJNZ WLKR
+  RET
+WLKC:
+  SUB  8
+  LD   L,A
+  LD   B,8
+WLKC1:
+  LD   (HL),C
+  LD   A,L
+  ADD  A,8
+  LD   L,A
+  DJNZ WLKC1
+  RET
+
+;One pixel walks the whole matrix;
+;white, red, green, blue.
+PIXTCK:
+  CALL CLRFB
+  LD   HL,(VTICK)
+  LD   A,H
+  AND  $03
+  LD   DE,WLKCOL
+  EX   DE,HL
+  CALL ADDHLA
+  LD   A,E
+  SRL  A
+  SRL  A
+  LD   E,(HL)
+  LD   L,A
+  LD   H,FB/256
+  LD   (HL),E
+  RET
+
+;=====================================
+;Data
+;=====================================
+;Scene table, 8 bytes each: init,
+;tick, name, duration (x32 ticks),
+;argument.
+SCNTAB:
+  DW   TITINI,TITTCK,NMTITL
+  DB   8,0
+  DW   WRPINI,WRPTCK,NMWARP
+  DB   8,0
+  DW   BALINI,BALTCK,NMBALL
+  DB   9,0
+  DW   NOINIT,HRTTCK,NMHRT
+  DB   6,0
+  DW   NOINIT,TWKTCK,NMTWK
+  DB   7,0
+  DW   NOINIT,CYCTCK,NMCYC
+  DB   8,0
+  DW   WIPINI,WIPTCK,NMWIPE
+  DB   9,0
+  DW   NOINIT,BOXTCK,NMBOX
+  DB   8,0
+  DW   NOINIT,SPITCK,NMSPI
+  DB   9,0
+  DW   NOINIT,RADTCK,NMRAD
+  DB   10,0
+  DW   NOINIT,PLATCK,NMPLAS
+  DB   10,0
+  DW   NOINIT,RGBTCK,NMRGB
+  DB   8,0
+  DW   FIRINI,FIRTCK,NMFIRE
+  DB   10,0
+  DW   RAIINI,RAITCK,NMRAIN
+  DB   16,0
+  DW   TXTINI,TXTTCK,NMMSG
+  DB   32,1
+  DW   SOLINI,SOLTCK,NMWHT
+  DB   4,CWHITE
+  DW   SOLINI,SOLTCK,NMRED
+  DB   3,CRED
+  DW   SOLINI,SOLTCK,NMGRN
+  DB   3,CGREEN
+  DW   SOLINI,SOLTCK,NMBLU
+  DB   3,CBLUE
+  DW   LEVINI,NOINIT,NMLEV
+  DB   4,0
+  DW   NOINIT,WLKTCK,NMWLK
+  DB   16,0
+  DW   NOINIT,PIXTCK,NMPIX
+  DB   32,0
+
+;Scene names for LCD row 2 (max 20).
+NMTITL:
+  DB   "TEC-1G title",0
+NMRAD:
+  DB   "Radar fan and sweep",0
+NMBOX:
+  DB   "Box zoom in and out",0
+NMWIPE:
+  DB   "Wipes",0
+NMSPI:
+  DB   "Spiral in and out",0
+NMRAIN:
+  DB   "Digital rain",0
+NMTWK:
+  DB   "Twinkle",0
+NMWARP:
+  DB   "Warp starfield",0
+NMBALL:
+  DB   "Bouncing balls",0
+NMPLAS:
+  DB   "Plasma",0
+NMRGB:
+  DB   "64 colour waves",0
+NMFIRE:
+  DB   "Fire",0
+NMCYC:
+  DB   "Colour cycle",0
+NMHRT:
+  DB   "Heartbeat",0
+NMMSG:
+  DB   "Message scroll",0
+NMWHT:
+  DB   "Test: all white",0
+NMRED:
+  DB   "Test: all red",0
+NMGRN:
+  DB   "Test: all green",0
+NMBLU:
+  DB   "Test: all blue",0
+NMLEV:
+  DB   "Test: levels 0-3",0
+NMWLK:
+  DB   "Test: row/col walk",0
+NMPIX:
+  DB   "Test: pixel walk",0
+
+;Title stream: pattern, colour pairs.
+;Bit 0 is the top row. Ends at TITEND.
+;Leading and trailing blanks let the
+;letters scroll on and off. Letters
+;are 8 rows tall, 2-pixel strokes:
+;T red, E green, C blue, hyphen
+;yellow, 1 cyan, G magenta.
+TITDAT:
+  DB   0,0,0,0,0,0,0,0
+  DB   0,0,0,0,0,0,0,0
+  DB   $03,CRED,$03,CRED
+  DB   $FF,CRED,$FF,CRED
+  DB   $03,CRED,$03,CRED
+  DB   0,0
+  DB   $FF,CGREEN,$FF,CGREEN
+  DB   $DB,CGREEN,$DB,CGREEN
+  DB   $DB,CGREEN,$DB,CGREEN
+  DB   0,0
+  DB   $7E,CBLUE,$FF,CBLUE
+  DB   $C3,CBLUE,$C3,CBLUE
+  DB   $C3,CBLUE,$C3,CBLUE
+  DB   0,0
+  DB   $18,CYEL,$18,CYEL
+  DB   $18,CYEL,$18,CYEL
+  DB   0,0
+  DB   $C0,CCYAN,$C2,CCYAN
+  DB   $FF,CCYAN,$FF,CCYAN
+  DB   $C0,CCYAN
+  DB   0,0
+  DB   $7E,CMAG,$FF,CMAG
+  DB   $C3,CMAG,$F3,CMAG
+  DB   $F3,CMAG,$F3,CMAG
+  DB   0,0,0,0,0,0,0,0
+  DB   0,0,0,0,0,0,0,0
+TITEND:
+
+;Scrolling text. Upper case, digits,
+;space and ! - . : + = * @ (@ is a
+;heart). End with 0.
+MSG2:
+  DB   "    MON3 * 64 COLOURS ON AN 8X8"
+  DB   " * I @ MY TEC-1G *    ",0
+
+;LCD template, 4 rows of 20.
+LCDTXT:
+  DB   "RGB DEMO  00/22     "
+  DB   "                    "
+  DB   "+ Next - Prev GO Hld"
+  DB   "0 Rst F Mode AD Exit"
+TXRUN:
+  DB   "RUN "
+TXSTEP:
+  DB   "STEP"
+TXHOLD:
+  DB   "HOLD"
+TXBURN:
+  DB   "BURN"
+;LCD position, row address command.
+LCDRTB:
+  DB   0,LCDROW1,20,LCDROW2
+  DB   40,LCDROW3,60,LCDROW4
+
+;7-seg 0-9, MON3 segment order.
+SEGTB:
+  DB   $EB,$28,$CD,$AD,$2E
+  DB   $A7,$E7,$29,$EF,$2F
+
+;Fire colours by heat 0-15, rainbow
+;and sine: copied to RAM together, so
+;keep these three in this order.
+FIRET:
+  DB   $00,$10,$10,$20,$20,$30,$30,$34
+  DB   $34,$38,$38,$3C,$3C,$3D,$3E,$3F
+;Rainbow, %00RRGGBB.
+HUETAB:
+  DB   $30,$34,$38,$3C,$2C,$1C,$0D,$0E
+  DB   $0F,$0B,$07,$13,$23,$33,$32,$31
+;One sine period, 32 steps, 0-15.
+SIN16:
+  DB   $08,$09,$0A,$0C,$0D,$0E,$0E,$0F
+  DB   $0F,$0F,$0E,$0E,$0D,$0C,$0A,$09
+  DB   $08,$06,$05,$03,$02,$01,$01,$00
+  DB   $00,$00,$01,$01,$02,$03,$05,$06
+
+
+;Radar blip pixels.
+BLIPS:
+  DB   17,14,53,42
+;Square ring per row.
+RINGT:
+  DB   3,2,1,0,0,1,2,3
+
+;Wipe metrics: x step, y step, start.
+WIPTB:
+  DB   2,0,0
+  DB   0,2,0
+  DB   1,1,0
+  DB   -1,1,7
+  DB   -2,0,14
+  DB   0,-2,14
+  DB   -1,-1,14
+  DB   1,-1,7
+
+;Rain speeds (1/256 row per tick).
+SPDTAB:
+  DB   $20,$28,$30,$3C,$48,$58,$68,$80
+;Rain tails by length 4-7: head
+;white-green, then fading greens.
+TAILT:
+  DB   $2E,$0C,$08,$04,0,0,0,0
+  DB   $2E,$1D,$0C,$08,$04,0,0,0
+  DB   $2E,$1D,$0C,$08,$08,$04,0,0
+  DB   $2E,$1D,$0C,$0C,$08,$04,$04,0
+
+;Star directions, AX AY, 1/16 pixel.
+DIRTAB:
+  DB   3,0,3,1,2,2,1,3,0,3,-1,3,-2,2,-3,1
+  DB   -3,0,-3,-1,-2,-2,-1,-3,0,-3,1,-3
+  DB   2,-2,3,-1
+
+;Balls: X, Y, VX, VY, colour (+BSUB).
+BALL0:
+  DB   $10,$00,3,0,CRED
+  DB   $40,$50,-2,-5,CGREEN
+  DB   $68,$20,4,2,CBLUE
+  DB   0
+
+
+;Breathing: extra fade by step.
+BRTAB:
+  DB   0,0,0,1,2,2,1,0
+
+;Hearts, big and small.
+HEARTB:
+  DB   $66,$FF,$FF,$FF,$7E,$3C,$18,$00
+HEARTS:
+  DB   $00,$24,$7E,$7E,$3C,$18,$00,$00
+
+;Walk colours: white, red, green, blue.
+WLKCOL:
+  DB   CWHITE,CRED,CGREEN,CBLUE
+
+;Proportional 5x7 font. Each glyph:
+;ASCII code, then column bytes left
+;to right, bit 0 = top row. Bit 7
+;marks the last column. 0 ends.
+FONT:
+  DB   $20,$00,$80
+  DB   '!',$DF
+  DB   '.',$C0
+  DB   ':',$A2
+  DB   '-',$08,$08,$08,$88
+  DB   '+',$08,$08,$3E,$08,$88
+  DB   '=',$14,$14,$14,$14,$94
+  DB   '*',$2A,$1C,$3E,$1C,$AA
+  DB   '@',$06,$0F,$1F,$3E,$1F,$0F,$86
+  DB   '0',$3E,$51,$49,$45,$BE
+  DB   '1',$42,$7F,$C0
+  DB   '2',$42,$61,$51,$49,$C6
+  DB   '3',$21,$41,$45,$4B,$B1
+  DB   '4',$18,$14,$12,$7F,$90
+  DB   '5',$27,$45,$45,$45,$B9
+  DB   '6',$3C,$4A,$49,$49,$B0
+  DB   '7',$01,$71,$09,$05,$83
+  DB   '8',$36,$49,$49,$49,$B6
+  DB   '9',$06,$49,$49,$29,$9E
+  DB   'A',$7E,$09,$09,$09,$FE
+  DB   'B',$7F,$49,$49,$49,$B6
+  DB   'C',$3E,$41,$41,$41,$A2
+  DB   'D',$7F,$41,$41,$22,$9C
+  DB   'E',$7F,$49,$49,$49,$C1
+  DB   'F',$7F,$09,$09,$09,$81
+  DB   'G',$3E,$41,$49,$49,$FA
+  DB   'H',$7F,$08,$08,$08,$FF
+  DB   'I',$41,$7F,$C1
+  DB   'J',$20,$40,$41,$3F,$81
+  DB   'K',$7F,$08,$14,$22,$C1
+  DB   'L',$7F,$40,$40,$40,$C0
+  DB   'M',$7F,$02,$0C,$02,$FF
+  DB   'N',$7F,$04,$08,$10,$FF
+  DB   'O',$3E,$41,$41,$41,$BE
+  DB   'P',$7F,$09,$09,$09,$86
+  DB   'Q',$3E,$41,$51,$21,$DE
+  DB   'R',$7F,$09,$19,$29,$C6
+  DB   'S',$46,$49,$49,$49,$B1
+  DB   'T',$01,$01,$7F,$01,$81
+  DB   'U',$3F,$40,$40,$40,$BF
+  DB   'V',$1F,$20,$40,$20,$9F
+  DB   'W',$3F,$40,$38,$40,$BF
+  DB   'X',$63,$14,$08,$14,$E3
+  DB   'Y',$03,$04,$78,$04,$83
+  DB   'Z',$61,$51,$49,$45,$C3
+  DB   0
+;Pixel angle 0-31 round the centre,
+;0 = up, clockwise.
+ANGTAB:
+  DB   $1C,$1D,$1E,$1F,$01,$02,$03,$04
+  DB   $1B,$1C,$1D,$1F,$01,$03,$04,$05
+  DB   $1A,$1B,$1C,$1E,$02,$04,$05,$06
+  DB   $19,$19,$1A,$1C,$04,$06,$07,$07
+  DB   $17,$17,$16,$14,$0C,$0A,$09,$09
+  DB   $16,$15,$14,$12,$0E,$0C,$0B,$0A
+  DB   $15,$14,$13,$11,$0F,$0D,$0C,$0B
+  DB   $14,$13,$12,$11,$0F,$0E,$0D,$0C
+;Pixel order, spiral from the
+;top-left corner clockwise inward.
+SPIRTB:
+  DB   $00,$01,$02,$03,$04,$05,$06,$07
+  DB   $0F,$17,$1F,$27,$2F,$37,$3F,$3E
+  DB   $3D,$3C,$3B,$3A,$39,$38,$30,$28
+  DB   $20,$18,$10,$08,$09,$0A,$0B,$0C
+  DB   $0D,$0E,$16,$1E,$26,$2E,$36,$35
+  DB   $34,$33,$32,$31,$29,$21,$19,$11
+  DB   $12,$13,$14,$15,$1D,$25,$2D,$2C
+  DB   $2B,$2A,$22,$1A,$1B,$1C,$24,$23
+
+;Space glyph
+FONTSP   EQU  FONT+1
