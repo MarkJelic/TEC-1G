@@ -1,6 +1,9 @@
 # Software Title
 A screenshot or picture of the game/application in action would be nice, but not necessary.
 
+## Catergory
+Demo, Games, Music, Education, Cryptography... or suggest a new one!
+
 ## Description
 Give us a story! The graphics on the TEC-1 are pretty rudimentary, so there is a lot of *imagination* required.
 What is the object of the game? What is the point of the software?
