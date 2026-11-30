@@ -1,7 +1,7 @@
 # Software Title
 A screenshot or picture of the game/application in action would be nice, but not necessary.
 
-## Catergory
+## Category
 Demo, Games, Music, Education, Cryptography... or suggest a new one!
 
 ## Description
