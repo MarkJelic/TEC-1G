@@ -1,29 +1,24 @@
-# matrix-demo: RGB 8x8 showcase for the TEC-1G
+# RGB 8x8 showcase for the TEC-1G
 
-A self-running show for the TEC-1G RGB 8x8 matrix, written to go into the
+A self-running show for the TEC-1G RGB 8x8 display, written to go into the
 updated DIAG ROM. It also runs from RAM under MON3 for testing. It has 15
 show scenes and 7 hold scenes for checking the matrix. Each pixel has 64
 colours: red, green and blue each get four brightness levels.
 
-The row scan, its timing and the four perceptual brightness levels come
-from the matrix-duty2, duty3 and duty4 tests (MatrixTests and LESSON.md),
-which were proven on the hardware.
-
 Files:
 
-- `matrix-demo.z80`: the source (ASM80, a single file plus `lib-constants.z80`).
-- `matrix-demo.hex`: the RAM test build, code at $4000.
-- `lib-constants.z80`: the port and constant include, the same file used by MatrixTests.
+- `RGB_8x8-Demo.z80`: the source (ASM80).
+- `RGB_8x8-Demo.hex`: the RAM test build, code at $4000.
 
 ## Running the RAM test build
 
 1. On the TEC-1G, start MON3's Intel HEX load (Fn-4).
-2. Send `matrix-demo.hex` at 4800, 8, N, 2. On the Windows laptop, use Tera Term's File > Send file.
+2. Send `RGB_8x8-Demo.hex` at 4800, 8, N, 2. On Windows, use Tera Term's File > Send file.
 3. Wait for PASS, then AD 4000 GO.
 
 The demo starts in RUN mode on scene 1. AD returns to MON3.
 
-To assemble it yourself: `npx -y asm80@1.11.14 -m Z80 matrix-demo.z80`
+To assemble it yourself: `npx -y asm80@1.11.14 -m Z80 RGB_8x8-Demo.z80`
 
 ## Keypad controls
 
