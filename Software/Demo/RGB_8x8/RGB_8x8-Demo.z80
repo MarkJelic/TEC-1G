@@ -1,8 +1,8 @@
 ;=====================================
-;MATRIX-DEMO.Z80  TEC-1G RGB 8x8
+;RGB_8X8-DEMO.Z80  TEC-1G RGB 8x8
 ;showcase for the DIAG ROM and MON3.
 ;ASM80. Test build: load the HEX,
-;then GO 4000.
+;then AD 4000 GO.
 ;=====================================
 ;
 ;A self-running show of 22 scenes on
