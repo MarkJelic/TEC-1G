@@ -11,7 +11,7 @@ All software will be in both .Z80 (Z80 Assembler) and .HEX (Intel HEX) format.
 Feel free to download the Assembler file, read it, learn from it and compile it yourself.
 Or if you just went to get stuck into it, download the Intel HEX file. 
 When loaded via the **MON3 Intel HEX** loader, the software will generally be placed
-at address `4000H`.  There are some exceptions to this, and that is why you should check
+at address `$4000`.  There are some exceptions to this, and that is why you should check
 the comments at the top of the .Z80 file, which will also give you instructions on
 how to play the game or use the software.
 
